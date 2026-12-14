@@ -108,6 +108,11 @@ io.on('connection', socket=>{
 const port=process.env.PORT||3000;
 async function start(){
   await pool.query(fs.readFileSync(path.join(__dirname,'schema.sql'),'utf8'));
+    await pool.query(`
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'member';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS membership TEXT NOT NULL DEFAULT 'Free';
+    UPDATE users SET role='owner', membership='Gold' WHERE lower(username)='ajlove';
+  `);
   server.listen(port,'0.0.0.0',()=>console.log(`GoChatty running on ${port}`));
 }
 start().catch(err=>{console.error('Startup failed:',err);process.exit(1)});
