@@ -115,22 +115,26 @@ CREATE TABLE IF NOT EXISTS room_admins (
 CREATE INDEX IF NOT EXISTS room_admins_user_id_idx ON room_admins(user_id);
 
 
--- Room moderation records. Idempotent so existing installations can be updated safely.
+-- Room moderation controls (safe to run repeatedly).
 CREATE TABLE IF NOT EXISTS room_mutes (
   room_id BIGINT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
   user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  expires_at TIMESTAMPTZ NOT NULL,
-  reason VARCHAR(200) NOT NULL DEFAULT '',
-  created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL, reason VARCHAR(240) NOT NULL DEFAULT '',
+  created_by BIGINT REFERENCES users(id) ON DELETE SET NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY(room_id,user_id)
 );
-CREATE INDEX IF NOT EXISTS room_mutes_expiry_idx ON room_mutes(expires_at);
 CREATE TABLE IF NOT EXISTS room_bans (
   room_id BIGINT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
   user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  reason VARCHAR(200) NOT NULL DEFAULT '',
-  created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  reason VARCHAR(240) NOT NULL DEFAULT '',
+  created_by BIGINT REFERENCES users(id) ON DELETE SET NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY(room_id,user_id)
 );
+CREATE TABLE IF NOT EXISTS room_kicks (
+  room_id BIGINT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL, reason VARCHAR(240) NOT NULL DEFAULT '',
+  created_by BIGINT REFERENCES users(id) ON DELETE SET NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY(room_id,user_id)
+);
+
