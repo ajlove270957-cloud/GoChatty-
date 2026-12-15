@@ -137,4 +137,3 @@ CREATE TABLE IF NOT EXISTS room_kicks (
   created_by BIGINT REFERENCES users(id) ON DELETE SET NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY(room_id,user_id)
 );
-
