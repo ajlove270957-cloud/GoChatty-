@@ -102,3 +102,35 @@ CREATE INDEX IF NOT EXISTS reports_created_at_idx ON reports(created_at DESC);
 -- Owner console fields. Safe to run repeatedly on existing databases.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE reports ADD COLUMN IF NOT EXISTS status VARCHAR(12) NOT NULL DEFAULT 'open';
+
+
+-- Room-scoped admin assignments. Owner remains the global super admin.
+CREATE TABLE IF NOT EXISTS room_admins (
+  room_id BIGINT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  assigned_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (room_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS room_admins_user_id_idx ON room_admins(user_id);
+
+
+-- Room moderation records. Idempotent so existing installations can be updated safely.
+CREATE TABLE IF NOT EXISTS room_mutes (
+  room_id BIGINT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  reason VARCHAR(200) NOT NULL DEFAULT '',
+  created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY(room_id,user_id)
+);
+CREATE INDEX IF NOT EXISTS room_mutes_expiry_idx ON room_mutes(expires_at);
+CREATE TABLE IF NOT EXISTS room_bans (
+  room_id BIGINT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reason VARCHAR(200) NOT NULL DEFAULT '',
+  created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY(room_id,user_id)
+);
