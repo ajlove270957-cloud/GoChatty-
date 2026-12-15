@@ -107,7 +107,7 @@ app.get('/api/owner/summary', requireOwner, async (req,res) => {
   res.json({ users: users.rows[0].count, rooms: rooms.rows[0].count, openReports: reports.rows[0].count, messages: messages.rows[0].count });
 });
 app.get('/api/owner/users', requireOwner, async (req,res) => {
-  const {rows}=await pool.query('SELECT id,username,email,is_suspended,created_at FROM users ORDER BY created_at DESC LIMIT 200');
+  const {rows}=await pool.query('SELECT id,username,email,is_suspended,created_at FROM users WHERE id<>$1 ORDER BY created_at DESC LIMIT 200',[req.session.userId]);
   res.json({users:rows});
 });
 app.post('/api/owner/users/:id/suspension', requireOwner, async (req,res) => {
@@ -146,6 +146,98 @@ app.patch('/api/owner/rooms/:id/tier', requireOwner, async (req,res) => {
   res.json({room:rows[0]});
 });
 
+// Owner-managed room admins. Assignments are scoped to one room at a time.
+app.get('/api/owner/room-admins', requireOwner, async (req,res) => {
+  const {rows}=await pool.query(`SELECT ra.room_id,ra.user_id,ra.created_at,
+    r.name AS room_name,r.slug AS room_slug,u.username,u.email
+    FROM room_admins ra JOIN rooms r ON r.id=ra.room_id JOIN users u ON u.id=ra.user_id
+    ORDER BY r.name,u.username`);
+  res.json({assignments:rows});
+});
+app.post('/api/owner/rooms/:id/admins', requireOwner, async (req,res) => {
+  const roomId=Number(req.params.id), userId=Number(req.body.userId);
+  if(!Number.isSafeInteger(roomId)||!Number.isSafeInteger(userId)||userId===Number(req.session.userId)) return res.status(400).json({error:'Choose a valid member and room.'});
+  const [room,user]=await Promise.all([pool.query('SELECT id FROM rooms WHERE id=$1',[roomId]),pool.query('SELECT id,is_suspended FROM users WHERE id=$1',[userId])]);
+  if(!room.rows[0]) return res.status(404).json({error:'Room not found.'});
+  if(!user.rows[0]) return res.status(404).json({error:'Member not found.'});
+  if(user.rows[0].is_suspended) return res.status(400).json({error:'A suspended member cannot be made a room admin.'});
+  await pool.query('INSERT INTO room_admins(room_id,user_id,assigned_by) VALUES($1,$2,$3) ON CONFLICT(room_id,user_id) DO NOTHING',[roomId,userId,req.session.userId]);
+  res.status(201).json({ok:true});
+});
+app.delete('/api/owner/rooms/:roomId/admins/:userId', requireOwner, async (req,res) => {
+  const roomId=Number(req.params.roomId), userId=Number(req.params.userId);
+  if(!Number.isSafeInteger(roomId)||!Number.isSafeInteger(userId)) return res.status(400).json({error:'Invalid room admin assignment.'});
+  const {rowCount}=await pool.query('DELETE FROM room_admins WHERE room_id=$1 AND user_id=$2',[roomId,userId]);
+  if(!rowCount) return res.status(404).json({error:'Room admin assignment not found.'});
+  res.json({ok:true});
+});
+
+
+// Room moderation: Owner and assigned room admins only.
+async function isOwnerUser(userId) {
+  if (!process.env.OWNER_EMAIL) return false;
+  const { rows } = await pool.query('SELECT email FROM users WHERE id=$1', [userId]);
+  return !!rows[0] && rows[0].email.toLowerCase() === process.env.OWNER_EMAIL.trim().toLowerCase();
+}
+async function canModerateRoom(userId, roomId) {
+  if (await isOwnerUser(userId)) return true;
+  const { rowCount } = await pool.query('SELECT 1 FROM room_admins WHERE room_id=$1 AND user_id=$2', [roomId,userId]);
+  return rowCount > 0;
+}
+async function roomBySlug(slug) {
+  const { rows } = await pool.query('SELECT id,slug FROM rooms WHERE slug=$1', [slug]);
+  return rows[0] || null;
+}
+async function moderatorRequest(req,res,next) {
+  try {
+    const room=await roomBySlug(req.params.slug);
+    if(!room) return res.status(404).json({error:'Room not found.'});
+    if(!(await canModerateRoom(req.session.userId,room.id))) return res.status(403).json({error:'Room moderator access only.'});
+    req.moderatedRoom=room; next();
+  } catch(e) { console.error(e); res.status(500).json({error:'Could not verify moderator access.'}); }
+}
+app.get('/api/rooms/:slug/moderation/status', requireAuth, async(req,res)=>{
+  try { const room=await roomBySlug(req.params.slug); if(!room)return res.status(404).json({error:'Room not found.'}); res.json({canModerate:await canModerateRoom(req.session.userId,room.id)}); }
+  catch(e){console.error(e);res.status(500).json({error:'Could not check room permissions.'});}
+});
+app.post('/api/rooms/:slug/moderation/mute', requireAuth, moderatorRequest, async(req,res)=>{
+  const target=Number(req.body.userId), minutes=Number(req.body.minutes||10), reason=String(req.body.reason||'').slice(0,200);
+  if(!Number.isSafeInteger(target)||target===Number(req.session.userId)||![5,10,30,60,1440].includes(minutes)) return res.status(400).json({error:'Choose a valid member and mute duration.'});
+  try {
+    const targetUser=await pool.query('SELECT id,email FROM users WHERE id=$1',[target]); if(!targetUser.rows[0])return res.status(404).json({error:'Member not found.'});
+    if(await isOwnerUser(target))return res.status(403).json({error:'The site owner cannot be moderated.'});
+    if(!(await isOwnerUser(req.session.userId)) && await canModerateRoom(target,req.moderatedRoom.id)) return res.status(403).json({error:'Room moderators cannot moderate one another.'});
+    await pool.query(`INSERT INTO room_mutes(room_id,user_id,expires_at,reason,created_by) VALUES($1,$2,NOW()+($3||' minutes')::interval,$4,$5) ON CONFLICT(room_id,user_id) DO UPDATE SET expires_at=EXCLUDED.expires_at,reason=EXCLUDED.reason,created_by=EXCLUDED.created_by`,[req.moderatedRoom.id,target,minutes,reason,req.session.userId]);
+    res.json({ok:true});
+  }catch(e){console.error(e);res.status(500).json({error:'Could not mute member.'});}
+});
+app.post('/api/rooms/:slug/moderation/kick', requireAuth, moderatorRequest, async(req,res)=>{
+  const target=Number(req.body.userId); if(!Number.isSafeInteger(target)||target===Number(req.session.userId))return res.status(400).json({error:'Choose a valid member.'});
+  try {
+    if(await isOwnerUser(target))return res.status(403).json({error:'The site owner cannot be kicked.'});
+    if(!(await isOwnerUser(req.session.userId)) && await canModerateRoom(target,req.moderatedRoom.id))return res.status(403).json({error:'Room moderators cannot kick one another.'});
+    const sockets=await io.in(`room:${req.params.slug}`).fetchSockets(); let kicked=0;
+    for(const sock of sockets){if(Number(sock.request.session.userId)===target){sock.leave(`room:${req.params.slug}`);sock.emit('room:removed',{reason:'You were removed from this room by a moderator.'});kicked++;}}
+    res.json({ok:true,kicked});
+  }catch(e){console.error(e);res.status(500).json({error:'Could not kick member.'});}
+});
+app.post('/api/rooms/:slug/moderation/ban', requireAuth, moderatorRequest, async(req,res)=>{
+  const target=Number(req.body.userId), reason=String(req.body.reason||'').slice(0,200);
+  if(!Number.isSafeInteger(target)||target===Number(req.session.userId))return res.status(400).json({error:'Choose a valid member.'});
+  try {
+    if(await isOwnerUser(target))return res.status(403).json({error:'The site owner cannot be banned.'});
+    if(!(await isOwnerUser(req.session.userId)) && await canModerateRoom(target,req.moderatedRoom.id))return res.status(403).json({error:'Room moderators cannot ban one another.'});
+    await pool.query('INSERT INTO room_bans(room_id,user_id,reason,created_by) VALUES($1,$2,$3,$4) ON CONFLICT(room_id,user_id) DO UPDATE SET reason=EXCLUDED.reason,created_by=EXCLUDED.created_by',[req.moderatedRoom.id,target,reason,req.session.userId]);
+    const sockets=await io.in(`room:${req.params.slug}`).fetchSockets(); for(const sock of sockets){if(Number(sock.request.session.userId)===target){sock.leave(`room:${req.params.slug}`);sock.emit('room:removed',{reason:'You are banned from this room.'});}}
+    res.json({ok:true});
+  }catch(e){console.error(e);res.status(500).json({error:'Could not ban member.'});}
+});
+app.delete('/api/rooms/:slug/moderation/messages/:id', requireAuth, moderatorRequest, async(req,res)=>{
+  const id=Number(req.params.id); if(!Number.isSafeInteger(id))return res.status(400).json({error:'Invalid message.'});
+  try {const {rowCount}=await pool.query('DELETE FROM messages WHERE id=$1 AND room_id=$2',[id,req.moderatedRoom.id]);if(!rowCount)return res.status(404).json({error:'Message not found.'});io.to(`room:${req.params.slug}`).emit('message:deleted',{id});res.json({ok:true});}
+  catch(e){console.error(e);res.status(500).json({error:'Could not delete message.'});}
+});
+
 const online = new Map();
 io.use(async (socket,next)=>{
   try {
@@ -163,7 +255,7 @@ io.on('connection', socket=>{
     if(typeof slug!=='string'||slug.length>60) return;
     const {rows}=await pool.query('SELECT id,name FROM rooms WHERE slug=$1',[slug]); if(!rows[0]) return;
     for(const r of socket.rooms) if(r.startsWith('room:')) socket.leave(r);
-    socket.join(`room:${slug}`); socket.data.roomId=rows[0].id; socket.data.slug=slug;
+    const banned=await pool.query('SELECT 1 FROM room_bans WHERE room_id=$1 AND user_id=$2',[rows[0].id,userId]); if(banned.rowCount){socket.emit('room:removed',{reason:'You are banned from this room.'});return;} socket.join(`room:${slug}`); socket.data.roomId=rows[0].id; socket.data.slug=slug;
     const count=io.sockets.adapter.rooms.get(`room:${slug}`)?.size||0; io.to(`room:${slug}`).emit('room:online',{count});
   });
   socket.on('message:send', async payload=>{
@@ -171,6 +263,7 @@ io.on('connection', socket=>{
       if(!socket.data.roomId || typeof payload?.body!=='string') return;
       const now=Date.now(); if(now-lastMessageAt<700){socket.emit('chat:error','Please slow down before sending another message.');return;} lastMessageAt=now;
       const body=payload.body.trim(); if(!body || body.length>1000) return;
+      const mute=await pool.query('SELECT expires_at FROM room_mutes WHERE room_id=$1 AND user_id=$2 AND expires_at>NOW()',[socket.data.roomId,userId]); if(mute.rowCount){socket.emit('chat:error',`You are muted in this room until ${new Date(mute.rows[0].expires_at).toLocaleString()}.`);return;}
       const {rows}=await pool.query('INSERT INTO messages(room_id,user_id,body) VALUES($1,$2,$3) RETURNING id,body,created_at',[socket.data.roomId,userId,body]);
       const {rows:u}=await pool.query('SELECT username FROM users WHERE id=$1',[userId]);
       io.to(`room:${socket.data.slug}`).emit('message:new',{...rows[0],user_id:userId,username:u[0].username});
