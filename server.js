@@ -28,7 +28,8 @@ const sessionMiddleware = session({
   cookie: { httpOnly: true, sameSite: 'lax', secure: isProduction, maxAge: 1000 * 60 * 60 * 24 * 7 }
 });
 app.use(sessionMiddleware);
-io.engine.use(sessionMiddleware);
+io.engine.use(sessionMiddleware); 
+// moderation rules go here
 app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 180, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.use(express.static('public'));
 
